@@ -1,0 +1,6 @@
+*.deb
+core.gz
+__pycache__/
+config.yaml
+.manager*
+*.log

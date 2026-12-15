@@ -1,0 +1,275 @@
+#!/usr/bin/python3 -I
+"""Mihomo Manager for Linux ARM64."""
+import os, sys, json, yaml, subprocess as sp, tempfile, time, socket, fcntl
+import getpass, http.client, urllib.request, urllib.parse, shutil, pwd, re
+from pathlib import Path
+os.umask(0o077)
+LIB=Path(__file__).resolve().parents[1]/'lib/mihomo-manager'
+D=Path.home()/'.config/mihomo-manager'
+CTL=['/usr/bin/systemctl','--user']
+UNIT='mihomo-manager.service'
+C=D/'config.yaml'
+B=D/'.manager-backup'
+U=D/'.manager-url'
+S=D/'manager.sock'
+G='PROXY'
+A=['自动选择','故障转移','DIRECT']
+def check(ok,msg):
+    if not ok: raise ValueError(msg)
+def write(p,b):
+    with tempfile.NamedTemporaryFile(dir=D,delete=False) as f:
+        f.write(b); f.flush(); os.fsync(f.fileno())
+    os.replace(f.name,p)
+def active():
+    return sp.call(CTL+['is-active','--quiet',UNIT])==0
+def service(op):
+    sp.run(CTL+[op,UNIT],check=True)
+def ready():
+    for _ in range(40):
+        try:
+            with socket.create_connection(('127.0.0.1',7897),.3):
+                if active():return
+        except OSError: pass
+        time.sleep(.25)
+    raise ValueError('服务未就绪')
+def api(group,name=None):
+    h=http.client.HTTPConnection('localhost',timeout=3)
+    try:
+        h.sock=socket.socket(socket.AF_UNIX); h.sock.settimeout(3); h.sock.connect(str(S))
+        h.request('GET' if name is None else 'PUT','/proxies/'+urllib.parse.quote(group,safe=''),
+                  None if name is None else json.dumps({'name':name}),{'Content-Type':'application/json'})
+        r=h.getresponse()
+        check(r.status in (200,204),'策略组请求失败')
+        if name is None:return json.loads(r.read())
+    finally:h.close()
+def load():
+    return yaml.safe_load(C.read_bytes())
+def dump(c):
+    return yaml.safe_dump(c,allow_unicode=True,sort_keys=False).encode()
+def validate(data):
+    with tempfile.NamedTemporaryFile(dir=D,suffix='.yaml') as f:
+        f.write(data);f.flush()
+        p=sp.run([str(LIB/'mihomo'),'-t','-d',str(D),'-f',f.name],stdout=sp.DEVNULL,stderr=sp.DEVNULL,timeout=25)
+        check(not p.returncode,'Mihomo 校验失败，未应用')
+def urlset(u):
+    if u:write(U,u)
+    else:U.unlink(missing_ok=True)
+def apply(data,url=None,after=None):
+    old=C.read_bytes(); prev=U.read_bytes() if U.exists() else b''
+    validate(data)
+    running=active()
+    write(B,json.dumps([old.decode(),prev.decode()]).encode())
+    try:
+        write(C,data)
+        if url is not None:urlset(url)
+        if running:
+            service('restart');ready()
+            if after:after()
+    except BaseException:
+        write(C,old);urlset(prev)
+        print('已恢复原配置文件，正在检查服务')
+        if running:service('restart');ready()
+        raise
+    print('已应用并保留上一版配置' if running else '已保存，服务仍为停止状态')
+def choices(c):
+    return A+[p['name'] for p in c['proxies']]
+def merge(c,ps):
+    check(isinstance(ps,list) and 0<len(ps)<=2000,'订阅须包含 Clash YAML proxies 节点列表')
+    names=[]
+    for p in ps:
+        check(isinstance(p,dict) and p.get('server') and p.get('type'),'节点格式不支持')
+        n=p.get('name')
+        check(isinstance(n,str) and n.strip() and not re.search(r'[\x00-\x1f\x7f-\x9f]',n),'节点名无效')
+        check(n not in names+A+[G,'GLOBAL','REJECT'],'节点名重复或冲突')
+        names.append(n)
+    groups={g['name']:g for g in c['proxy-groups']}
+    check(set(groups)==set([G]+A[:2]),'策略组结构已变化，请先检查')
+    c['proxies']=ps
+    groups[G]['proxies']=choices(c)
+    for k in A[:2]:groups[k]['proxies']=names.copy()
+def safe(u):
+    check(u.startswith('https://') and urllib.parse.urlsplit(u).hostname,'仅接受 HTTPS 订阅链接')
+    return u
+class Redirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,req,fp,code,msg,headers,newurl):
+        return super().redirect_request(req,fp,code,msg,headers,safe(newurl))
+def update(c,new):
+    check(new or U.exists(),'尚未保存链接，请先选 6')
+    if new:check(sys.stdin.isatty(),'请在交互终端中输入链接')
+    u=safe(getpass.getpass('粘贴可信的 Clash HTTPS 订阅链接（隐藏输入）: ').strip() if new else U.read_text())
+    try:
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),Redirect())
+        with opener.open(urllib.request.Request(u,headers={'User-Agent':'clash.meta'}),timeout=20) as r:
+            b=r.read(4194305)
+        check(len(b)<=4194304,'过大')
+        ps=yaml.safe_load(b)['proxies']
+    except Exception:raise ValueError('直连下载失败或内容不是 Clash YAML，请检查网络与订阅格式') from None
+    before=len(c['proxies']);merge(c,ps)
+    print('节点数',before,'→',len(ps),'，保留端口和规则。链接仅保存于本机用户私有文件。')
+    if yes('更新并在运行时重启代理？'):
+        apply(dump(c),u.encode())
+        if not active() and yes('现在启动并设置登录自启？'):start()
+def yes(msg):return input(msg+' [y/N] ').strip().lower()=='y'
+def select(c,name):
+    group='GLOBAL' if c['mode']=='global' else G
+    if group=='GLOBAL':api(group,G)
+    api(G,name)
+    check(api(G)['now']==name,'选择未生效')
+    print('当前策略',name)
+def switch(c,name):
+    check(active(),'请先启动服务')
+    check(c['mode']!='direct','请先切换到规则或全局模式')
+    if c.get('external-controller-unix')!=str(S) or not S.exists():
+        if not yes('需启用用户私有管理套接字并重启一次代理，继续？'):return
+        c['external-controller-unix']=str(S)
+        apply(dump(c),after=lambda:select(c,name))
+    else:select(c,name)
+def mode(c,m):
+    if c['mode']==m:print('已处于该模式');return
+    if not yes('切换到 '+m+' 并在运行时重启代理？'):return
+    c['mode']=m
+    if m=='global':
+        c['external-controller-unix']=str(S)
+        apply(dump(c),after=lambda:api('GLOBAL',G))
+    else:apply(dump(c))
+def status(c):
+    print('运行中' if active() else '已停止','| 模式',c['mode'],'| 端口',c['mixed-port'],'| 节点',len(c['proxies']),'| 规则',len(c['rules']))
+    print('订阅链接','已保存' if U.exists() else '未设置（首次选 6）','| 上一版','可恢复' if B.exists() else '暂无')
+    if S.exists() and active():
+        print(G,api(G)['now'])
+        if c['mode']=='global':print('GLOBAL',api('GLOBAL')['now'])
+def test():
+    for u in ['https://www.google.com/generate_204','https://github.com/','https://pypi.org/simple/pip/']:
+        print(u,flush=True)
+        sp.call(['/usr/bin/curl','-q','--noproxy','','-x','http://127.0.0.1:7897','-sS','-o','/dev/null','-w','HTTP %{http_code}  %{time_total}s\n','--max-time','10',u])
+
+def init():
+    check(os.getuid()!=0,'请在个人登录终端运行，不用 sudo')
+    D.mkdir(parents=True,exist_ok=True,mode=0o700)
+    check(not D.is_symlink() and D.stat().st_uid==os.getuid(),'配置目录归属异常')
+    D.chmod(0o700)
+    if not (D/'Country.mmdb').exists():
+        (D/'Country.mmdb').symlink_to(LIB/'Country.mmdb')
+    if not C.exists():
+        c=yaml.safe_load((LIB/'template.yaml').read_bytes())
+        c['external-controller-unix']=str(S)
+        write(C,dump(c))
+
+def start():
+    check(load()['proxies'],'请先选 6 导入订阅')
+    if not active():
+        with socket.socket() as sock:
+            check(sock.connect_ex(('127.0.0.1',7897))!=0,'7897 已被占用，请先处理原代理')
+    sp.run(CTL+['daemon-reload'],check=True)
+    sp.run(CTL+['enable','--now',UNIT],check=True)
+    ready()
+    print('已启动并启用登录自启。桌面与终端代理可选 15 开启')
+
+def setting(op,k,v=None):
+    schema,key=k.rsplit('/',1)
+    return sp.check_output(['gsettings',op,'org.gnome.system.proxy'+schema,key]+([] if v is None else [v]),text=True).strip()
+
+def desktop(on):
+    state=D/'desktop.json'
+    env=D/'proxy.sh'
+    bypass='localhost,127.0.0.1,::1,.localhost,.local,.lan,.home.arpa,127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fc00::/7,fe80::/10'
+    if on:
+        check(active(),'请先启动服务')
+        ready()
+        check(not state.exists(),'已经启用，重新配置请先选 16')
+        keys={}
+        if shutil.which('gsettings') and 'org.gnome.system.proxy' in sp.check_output(['gsettings','list-schemas'],text=True).splitlines():
+            for kind in ['http','https','socks']:
+                keys['.'+kind+'/host']="'127.0.0.1'"
+                keys['.'+kind+'/port']='7897'
+            keys['/ignore-hosts']=repr([('*'+s if s.startswith('.') else s) for s in bypass.split(',')])
+            keys['/mode']="'manual'"
+        saved={k:[setting('get',k),v] for k,v in keys.items()}
+        write(state,json.dumps(saved).encode())
+        for k,(_,v) in saved.items():setting('set',k,v)
+        lines=['export '+k+'=http://127.0.0.1:7897' for k in 'http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY'.split()]
+        lines+=['export no_proxy='+bypass,'export NO_PROXY='+bypass]
+        write(env,('\n'.join(lines)+'\n').encode())
+        if not keys:print('缺少 GSettings，仅配置终端和登录环境')
+    else:
+        env.unlink(missing_ok=True)
+        if state.exists():
+            for k,(old,v) in reversed(list(json.loads(state.read_bytes()).items())):
+                if setting('get',k)==v:setting('set',k,old)
+            state.unlink()
+    for file,line in [('.bashrc',HOOK),('.profile',HOOK),('.chromium-browser.init',CHROME)]:
+        p=Path.home()/file
+        if p.is_symlink():
+            print('跳过符号链接',file);continue
+        body=p.read_bytes() if p.exists() else b''
+        block=('\n# mihomo-manager arm64\n'+line+'\n').encode()
+        if on and block not in body:
+            with p.open('ab') as f:f.write(block)
+        if not on and block in body:
+            with p.open('r+b') as f:f.write(body.replace(block,b''));f.truncate()
+    print('请重新登录桌面并完全退出后重开浏览器。已有终端环境不会改变。')
+
+HOOK='if [ -r "$HOME/.config/mihomo-manager/proxy.sh" ]; then . "$HOME/.config/mihomo-manager/proxy.sh"; fi'
+CHROME='CHROMIUM_FLAGS="$CHROMIUM_FLAGS --proxy-server=http://127.0.0.1:7897 --proxy-bypass-list=<local>;localhost;*.localhost;*.local;*.lan;*.home.arpa;127.0.0.0/8;[::1];10.0.0.0/8;172.16.0.0/12;192.168.0.0/16;169.254.0.0/16;fc00::/7;fe80::/10"'
+
+def action(k):
+    c=load()
+    if k=='1':status(c)
+    elif k=='2':start()
+    elif k in ('3','4'):
+        if k=='4':check(c['proxies'],'请先导入订阅')
+        if k=='3' and not yes('停止后依赖代理的程序可能断网，确认？'):return
+        service({'2':'start','3':'stop','4':'restart'}[k])
+        if k!='3':ready()
+        status(c)
+    elif k in ('5','6'):update(c,k=='6')
+    elif k in ('7','8'):
+        opts=choices(c)
+        for i,n in enumerate(opts,1):print(i,n)
+        if k=='8':
+            i=input('输入序号，回车取消: ').strip()
+            if not i:return
+            check(i.isdecimal() and 1<=int(i)<=len(opts),'序号无效')
+            switch(c,opts[int(i)-1])
+    elif k in ('9','10','13'):mode(c,{'9':'rule','10':'global','13':'direct'}[k])
+    elif k=='11':test()
+    elif k=='12':
+        check(B.exists(),'暂无上一版')
+        if yes('恢复上次配置和订阅链接并在运行时重启代理？'):
+            data,u=json.loads(B.read_bytes());apply(data.encode(),u.encode())
+    elif k=='14':validate(C.read_bytes());print('配置校验通过')
+    elif k in ('15','16'):desktop(k=='15')
+    elif k=='17':
+        desktop(False)
+        sp.run(CTL+['disable','--now',UNIT],check=True)
+    else:print('请输入菜单编号')
+def main():
+    init()
+    lock=open(D/'.manager-lock','a')
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    if len(sys.argv)>1:
+        action({'status':'1','test':'11','check':'14','nodes':'7','update':'5','reset':'17'}.get(sys.argv[1],sys.argv[1]));return
+    print('Mihomo Manager 1.0.0 · ARM64')
+    status(load())
+    while True:
+        print("""
+ 1 状态       2 启动       3 停止       4 重启
+ 5 更新订阅   6 更换链接   7 查看节点   8 切换节点
+ 9 智能分流  10 全局模式  11 网络测试  12 恢复上一版
+13 直连模式  14 校验配置
+15 开启桌面和终端代理   16 恢复代理设置
+17 恢复代理并停用服务    0 退出
+全局模式跳过分流规则，局域网仅靠应用绕过。""")
+        k=input('请选择 > ').strip()
+        if k=='0':break
+        try:action(k)
+        except ValueError as e:print('操作未完成:',e if type(e)==ValueError else '请检查配置')
+        except (EOFError,KeyboardInterrupt):raise
+        except Exception as e:print('操作失败:',type(e).__name__,'请检查服务状态')
+if __name__=='__main__':
+    try:main()
+    except (EOFError,KeyboardInterrupt):print()
+    except BlockingIOError:sys.exit('另一个管理工具正在运行')
+    except Exception as e:sys.exit('操作失败: '+(str(e) if type(e)==ValueError else type(e).__name__))
+
+

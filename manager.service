@@ -1,0 +1,13 @@
+[Unit]
+Description=Mihomo Manager ARM64
+ConditionPathExists=%h/.config/mihomo-manager/config.yaml
+
+[Service]
+ExecStart=/usr/lib/mihomo-manager/mihomo -d %h/.config/mihomo-manager
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
